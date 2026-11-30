@@ -42,7 +42,7 @@ services:
   # they stop answering. Dependabot proposes the change (.github/dependabot.yml).
   # ---------------------------------------------------------------------------
   traefik:
-    image: traefik:v3.7.19
+    image: traefik:v3.8.0
     container_name: edge-traefik
     ports:
       - "80:80"
