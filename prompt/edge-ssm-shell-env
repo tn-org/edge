@@ -1,0 +1,14 @@
+# Turns a Session Manager shell into a bash login shell ("Login prompt" in the README)
+# Installed to: /etc/edge-ssm-shell-env (by setup-prompt.sh, together with
+# systemd/amazon-ssm-agent.service.d/edge-login-shell.conf, which points ENV at it)
+#
+# Session Manager starts bash as sh and not as a login shell, so /etc/profile.d and the
+# prompt there are never read. An interactive sh does read the file ENV names.
+# EDGE_LOGIN_SHELL keeps an sh started from the login shell from switching again.
+# The session starts in /app; on a host without it, it stays where it started.
+
+case $- in *i*) ;; *) return ;; esac
+[ -n "$EDGE_LOGIN_SHELL" ] && return
+export EDGE_LOGIN_SHELL=1
+cd /app 2>/dev/null
+[ -x /bin/bash ] && exec /bin/bash -l
