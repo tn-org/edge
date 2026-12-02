@@ -13,6 +13,7 @@ What is in here:
 | `traefik/`                                      | Static config template plus the host-wide dynamic config (TLS, middlewares) |
 | `crowdsec/`                                     | Acquisition (Traefik access log) and the collections to enable              |
 | `systemd/` `logrotate/` `auto-patch/` `sysctl/` | Host maintenance timers, log rotation, OS auto-updates, swap unit + tuning  |
+| `prompt/`                                       | Login prompt and the switch to bash for Session Manager shells              |
 | `scripts/`                                      | Setup, deploy, notification and blocking operations                         |
 
 **Nothing here is application specific.** There is no domain list, no upstream list and
@@ -58,8 +59,9 @@ Log in to the server over SSH or a session manager as the deploy user (for examp
    2023 AMI ships none of them), asks for the ACME e-mail and whether this host runs
    the shared PostgreSQL, fills `.env` (secrets generated with openssl) and runs
    `make setup`: shared network, rendered config, Traefik + CrowdSec, then a swapfile
-   with its boot unit and swappiness setting (see "Swap" below), the `/etc` files and
-   systemd timers (log rotation, OS auto-updates, pending reboot check, blocking report,
+   with its boot unit and swappiness setting (see "Swap" below), the login prompt (see
+   "Login prompt" below), the `/etc` files and systemd timers (log rotation, OS
+   auto-updates, pending reboot check, blocking report,
    certificate expiry report, disk usage record, access log count, host sync). The
    auto-follow timer
    (`edge-update`) is installed but deliberately left disabled.
@@ -293,6 +295,96 @@ file or symlink at that path as the leftover of a run that was killed outright.
   boot only; the next `make host-apply` still turns it on. A link to any other file
   stands in for edge's file, and at boot systemd reads the file it points to.
 
+## Login prompt
+
+`make host-apply` (and so `make setup` on a new host) gives the shells on the host a
+prompt that says where they are:
+
+```
+app-prod:/app/myapp/main/prod (main)
+$
+```
+
+The host name comes first, in bold and in the host's colour, then the working directory
+in cyan and the git branch in yellow; the command goes on the next line. On a detached
+HEAD the short commit takes the branch's place, and outside a git repository nothing is
+shown there. `scripts/setup-prompt.sh` does the work.
+
+Two keys in `.env` decide what it shows. Both may stay empty.
+
+- `EDGE_HOST_NAME`: the host name, set with `hostnamectl set-hostname` when the host runs
+  or boots under another one. One label of lower-case letters, digits and hyphens, no
+  dots: the prompt shows a host name up to its first dot. Empty leaves the host name as
+  it is.
+- `EDGE_PROMPT_COLOR`: the colour of the host name, one of `red`, `green`, `yellow`,
+  `blue`, `magenta`, `cyan` and `white`. Empty takes it from `APP_ENV`: red for
+  `production`, yellow for `staging`, green otherwise.
+
+A value either key does not accept stops `make host-apply` at this step, before the step
+changes anything; the steps after it are not run. A shell that is already open keeps its
+prompt and its host name until it logs in again.
+
+A login also starts in `/app`, where edge and the applications are, instead of the home
+directory. That applies to a Session Manager shell and to an interactive login shell
+that starts in the home directory (SSH, `sudo -i`). A command run over SSH, a shell
+opened from another directory and a host without `/app` are left where they are.
+
+### Session Manager shells
+
+Session Manager starts its shell as `sh` (bash under that name) and not as a login shell,
+so it never reads `/etc/profile.d`, and the prompt stays `sh-5.2$`. An interactive `sh`
+does read the file named by the `ENV` environment variable, and every session inherits
+the environment of the SSM Agent. On a host with `amazon-ssm-agent.service` the step
+therefore also installs a file for `ENV` that moves the session to `/app` and replaces
+its `sh` with `bash -l`, and a drop-in that sets `ENV` for the agent. While the running agent does not
+have the setting yet, the step reloads systemd and restarts the agent: sessions already
+open stay connected, and the next one starts as a bash login shell with the prompt. It
+restarts the agent only when `make host-apply` runs with a terminal. A run without one
+may itself be a Run Command, which the agent it would restart is carrying out, so that
+run leaves the agent alone and prints the command to restart it; the next run from a
+Session Manager shell restarts it as well. The shells Run Command starts are not
+affected: they are not interactive, and the file does nothing for them. A host without
+the agent skips this part, with one line saying so.
+
+The files, each owned by root with mode 644 and written only when it differs:
+
+- `/etc/profile.d/zz-edge-prompt.sh`, from `prompt/zz-edge-prompt.sh` with the colour
+  filled in
+- `/etc/edge-ssm-shell-env`, from `prompt/edge-ssm-shell-env`
+- `/etc/systemd/system/amazon-ssm-agent.service.d/edge-login-shell.conf`, from
+  `systemd/amazon-ssm-agent.service.d/edge-login-shell.conf`
+
+A symlink in place of one of them is left alone.
+
+### Taking it off a host
+
+No key turns it off, and the next `make host-apply` puts back a file that was removed.
+Replace the prompt and the drop-in with links to `/dev/null` instead, which it leaves
+alone, and restart the agent so that new sessions stay `sh`:
+
+```
+sudo ln -sf /dev/null /etc/profile.d/zz-edge-prompt.sh
+sudo ln -sf /dev/null /etc/systemd/system/amazon-ssm-agent.service.d/edge-login-shell.conf
+sudo systemctl daemon-reload
+sudo systemctl restart amazon-ssm-agent
+```
+
+The host name stays as it was set. To change it by hand, empty `EDGE_HOST_NAME` first
+and run `sudo hostnamectl set-hostname <name>`.
+
+### Hosts where the prompt was set up by hand
+
+`/etc/profile.d/zz-prompt.sh`, `/etc/ssm-shell-env` and
+`/etc/systemd/system/amazon-ssm-agent.service.d/shell-env.conf` are not edge's.
+`make host-apply` neither uses nor removes them, and while they stay they win over edge's
+files, whose names sort before theirs. Once `make host-apply` has run, remove them:
+
+```
+sudo rm /etc/profile.d/zz-prompt.sh /etc/ssm-shell-env /etc/systemd/system/amazon-ssm-agent.service.d/shell-env.conf
+sudo systemctl daemon-reload
+sudo systemctl restart amazon-ssm-agent
+```
+
 ## Exposing an application
 
 **Nothing has to change in edge.** Adding labels to the application's compose file is
@@ -407,6 +499,8 @@ are written either way and simply go unread.
 | `COMPOSE_PROFILES`     | —             | Optional services to include in `up`/`update`; `db` adds the shared PostgreSQL instance               |
 | `POSTGRES_PASSWORD`    | —             | Superuser password of the shared PostgreSQL instance; read only when the db service starts            |
 | `POSTGRES_PORT`        | `5432`        | Host-side loopback port of the shared PostgreSQL instance; containers always use `edge-postgres:5432` |
+| `EDGE_HOST_NAME`       | —             | Host name `make host-apply` sets with `hostnamectl`; empty leaves the host name as it is              |
+| `EDGE_PROMPT_COLOR`    | —             | Prompt colour of the host name; empty = from `APP_ENV` (production red, staging yellow, else green)   |
 
 Generate `CROWDSEC_BOUNCER_KEY` with `openssl rand -hex 32`. `.env` is not tracked by git
 and exists only on the server. Compare it against the example with `make env CMD=check`.

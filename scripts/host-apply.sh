@@ -15,6 +15,9 @@
 # Creating the swapfile keeps the disk busy. "Swap" in the README gives the reasons and
 # says when to run this.
 #
+# setup-prompt comes before setup-auto-patch, which writes the host name into
+# /etc/dnf/automatic.conf, so a host name set from .env reaches it in the same run.
+#
 # The host-sync run at the end does not fail host-apply either (see there).
 #
 # setup-update (the auto-follow timer) is only installed, never enabled. Hosts that should
@@ -97,6 +100,7 @@ esac
 
 for step in \
   setup-logs \
+  setup-prompt \
   setup-auto-patch \
   setup-reboot-check \
   setup-bans \

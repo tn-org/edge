@@ -100,8 +100,9 @@ installed by `make host-apply`; enable it once per host with
 | `make docker-prune` | Remove unused docker images                             | —                                                          | server  | manual (weekly: docker-prune.timer) |
 
 - `host-apply` runs the `scripts/setup-*.sh` steps in turn: first the swapfile with its
-  boot unit and its swappiness (`setup-swap.sh`), then log rotation, OS auto-updates, the
-  pending reboot check, the blocking report, the image cleanup, the disk usage record, the
+  boot unit and its swappiness (`setup-swap.sh`), then log rotation, the host name and
+  login prompt ("Login prompt" in `README.md`), OS auto-updates, the pending reboot check,
+  the blocking report, the image cleanup, the disk usage record, the
   access log count, the certificate report, host
   sync and the auto-follow unit, and it ends with one host sync run. The whole run is
   safe to repeat, and only one runs at a time: a second `host-apply` waits up to 10
