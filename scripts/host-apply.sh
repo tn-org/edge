@@ -15,6 +15,10 @@
 # Creating the swapfile keeps the disk busy. "Swap" in the README gives the reasons and
 # says when to run this.
 #
+# setup-docker-data never restarts docker. Where docker already keeps its data somewhere
+# else than EDGE_DOCKER_DATA_ROOT, it changes nothing, says how to switch by hand and the
+# run goes on.
+#
 # setup-prompt comes before setup-auto-patch, which writes the host name into
 # /etc/dnf/automatic.conf, so a host name set from .env reaches it in the same run.
 #
@@ -99,6 +103,7 @@ EOF
 esac
 
 for step in \
+  setup-docker-data \
   setup-logs \
   setup-prompt \
   setup-auto-patch \

@@ -13,6 +13,9 @@
 # make env, make setup). Idempotent: existing .env values are kept, only empty
 # ones are filled in.
 #
+# A .env that is already there (a host with a second disk for /app, see the README)
+# can name where docker keeps its data; that goes in before docker is installed.
+#
 # Afterwards log out and back in once so your own shell picks up the docker
 # group; the script itself does not need it (it runs make setup through sg).
 set -euo pipefail
@@ -31,6 +34,15 @@ while [ $# -gt 0 ]; do
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
+
+# Only a .env that is already here can name docker's data location, as on a host whose
+# /app is its own volume. It goes in before docker is installed and first started, so
+# docker never starts with its data anywhere else.
+if [ -f .env ]; then
+  echo "Setting docker's data location..."
+  scripts/setup-docker-data.sh
+  echo ""
+fi
 
 echo "Installing packages (git, make, docker)..."
 sudo dnf install -y git make docker

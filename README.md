@@ -39,6 +39,9 @@ One server
 (hosts that should follow automatically can enable a timer). No CI configuration and no
 cloud secrets or variables are required.
 
+A host whose `/app` is a volume of its own starts with that volume and two `.env` keys
+first: see "Hosts with a second disk for `/app`" below.
+
 Log in to the server over SSH or a session manager as the deploy user (for example
 `ssm-user` on Amazon Linux with SSM), then:
 
@@ -81,6 +84,137 @@ Log in to the server over SSH or a session manager as the deploy user (for examp
    ```
    If the acquisition section of `cscli metrics` stays empty, CrowdSec is not reading the
    log. It still exits successfully in that state, so check it by eye.
+
+## Hosts with a second disk for `/app`
+
+A host can keep everything that is not the OS on a second EBS volume mounted at `/app`:
+edge in `/app/edge` with its `.env`, the applications, docker's data and the swapfile.
+The root volume then holds the OS alone, and replacing the OS is a new root volume with
+the same `/app` volume attached again. Two keys in `.env`, both empty on a host with one
+disk, put docker's data and the swapfile on that volume:
+
+```
+EDGE_SWAP_FILE=/app/swapfile
+EDGE_DOCKER_DATA_ROOT=/app/docker
+```
+
+- `EDGE_SWAP_FILE` moves the swapfile `make host-apply` makes and turns on. The rules
+  under "Swap" apply to that path; "Elsewhere than `/swapfile`" there says what differs.
+- `EDGE_DOCKER_DATA_ROOT` is where docker keeps its images, containers, networks and
+  volumes. `scripts/setup-docker-data.sh` sets `data-root` in `/etc/docker/daemon.json`
+  to it, keeping the file's other keys, and installs
+  `/etc/systemd/system/docker.service.d/edge-data-root.conf` from
+  `systemd/docker.service.d/edge-data-root.conf`. Its `RequiresMountsFor=` keeps docker
+  from starting before `/app` is mounted: started earlier, docker would make an empty data
+  directory on the root volume and run every container from nothing. A host that boots
+  without the volume does not start docker. `bootstrap-host.sh` runs the step before it
+  installs docker, so docker starts with its data on the volume from the first time, and
+  `make host-apply` runs it too. Each file is written only when it differs.
+
+The docker step never restarts docker and never moves data. Where docker runs with its
+data somewhere else, or is stopped with data in the place it would start from, the step
+changes nothing: it says where the data is and prints the commands that switch by hand,
+and the rest of the run goes on. Switching stops every container on the host. docker then
+sees only what is in the new directory: what is in the old one stays on the disk but is
+no longer seen, so it is copied over first, or every application is pulled or built and
+started again. Emptying the key leaves `daemon.json` and the drop-in as they are.
+
+A value of either key that is not an absolute path made of letters, digits, underscores
+and dots (and hyphens, for `EDGE_DOCKER_DATA_ROOT`), with no quotes or spaces, is refused
+before anything is changed. The swap step then fails with a warning to the ops console,
+as for any other swap failure. The docker step stops `make host-apply` at that step, and
+the bootstrap before it installs anything.
+
+The one line added by hand is the mount of `/app` in `/etc/fstab`, which edge cannot add
+since it lives on that volume:
+
+```
+LABEL=app /app xfs defaults,noatime,nofail 0 2
+```
+
+`nofail` lets the host boot without the volume, to repair it. docker and the swapfile
+stay off until the volume is back.
+
+### Bringing up a new host with a second disk
+
+1. Create the volume, attach it to the instance and log in as the deploy user. `lsblk`
+   shows its device name (`nvme1n1` below).
+2. Make the filesystem with the label the fstab line uses, and mount it
+   ```
+   sudo mkfs.xfs -L app /dev/nvme1n1
+   sudo mkdir /app
+   echo 'LABEL=app /app xfs defaults,noatime,nofail 0 2' | sudo tee -a /etc/fstab
+   sudo systemctl daemon-reload
+   sudo mount /app
+   sudo chown "$(id -un):$(id -gn)" /app
+   ```
+3. Clone the repo and write the two keys into `.env` before the bootstrap, so that docker
+   starts with its data on the volume from the first time
+   ```
+   sudo dnf install -y git
+   git clone https://github.com/tn-org/edge.git /app/edge
+   cd /app/edge
+   cp .env.example .env
+   scripts/env-setup.sh set EDGE_SWAP_FILE /app/swapfile
+   scripts/env-setup.sh set EDGE_DOCKER_DATA_ROOT /app/docker
+   ```
+4. Go on with step 2 of "Bringing up a new host" (`bash scripts/bootstrap-host.sh`). Its
+   `make setup` creates `/app/swapfile`.
+
+### Replacing the OS
+
+1. On the old instance, stop the containers (`docker compose stop` in each application
+   and in `/app/edge`), then stop the instance and detach the `/app` volume.
+2. Launch the new instance with a root volume only, attach the `/app` volume and log in
+   as the deploy user.
+3. Mount `/app` with the fstab line
+   ```
+   sudo mkdir /app
+   echo 'LABEL=app /app xfs defaults,noatime,nofail 0 2' | sudo tee -a /etc/fstab
+   sudo systemctl daemon-reload
+   sudo mount /app
+   sudo findmnt --verify
+   ```
+4. Run the bootstrap. `.env` is on the volume, so docker gets its data location before it
+   is installed, and `make setup` turns `/app/swapfile` on again and installs its unit
+   without writing the file
+   ```
+   cd /app/edge
+   bash scripts/bootstrap-host.sh
+   ```
+5. Log out and back in, then start the applications. Their images, containers and
+   volumes are in `/app/docker` already.
+
+What lives outside `/app` (the host name, the login prompt, the timers) comes back with
+`make setup`, as on any new host. Anything else that was put on the old root volume by
+hand has to be put back by hand.
+
+### Hosts where the second disk was set up by hand
+
+A host that got its swapfile and docker's data onto `/app` by hand, before these keys
+existed, moves over with the two keys and one run, once `make update` has brought this
+version:
+
+```
+make env KEY=EDGE_SWAP_FILE VALUE=/app/swapfile
+make env KEY=EDGE_DOCKER_DATA_ROOT VALUE=/app/docker
+make host-apply
+```
+
+The swap step finds `/app/swapfile` on and takes it over: it installs
+`app-swapfile.swap` and `99-zz-swap.conf` and writes nothing to the swapfile. The docker
+step finds docker running with `/app/docker` and `data-root` already in `daemon.json`,
+leaves that file as it is and installs its drop-in; docker is not restarted. The swap
+step names the `/etc/fstab` line and the sysctl file that are no longer needed and leaves
+them, and the hand-made drop-in for docker is no longer needed either. Take them out:
+
+```
+sudo sed -i '\|^/app/swapfile[[:space:]]|d' /etc/fstab
+sudo rm /etc/sysctl.d/99-zz-app-swap.conf
+sudo rm /etc/systemd/system/docker.service.d/app-mount.conf
+sudo systemctl daemon-reload
+sudo findmnt --verify
+```
 
 ## Updating
 
@@ -295,6 +429,47 @@ file or symlink at that path as the leftover of a run that was killed outright.
   boot only; the next `make host-apply` still turns it on. A link to any other file
   stands in for edge's file, and at boot systemd reads the file it points to.
 
+### Elsewhere than `/swapfile`
+
+`EDGE_SWAP_FILE` in `.env` names another path for the swapfile: `/app/swapfile` on a host
+with a second disk for `/app` (see "Hosts with a second disk for `/app`"). Empty, or
+`/swapfile`, leaves everything above as it is. With another path, the rules above apply
+to that path in place of `/swapfile`, its `.tmp` file included, with these differences:
+
+- The 75% limit applies to the filesystem the file is on, not to the root filesystem,
+  and writing the file keeps that volume busy.
+- The boot unit is named after the path the way systemd names swap units:
+  `app-swapfile.swap` for `/app/swapfile`. `make host-apply` writes it from
+  `systemd/swapfile.swap` with the path put in and the comments left out, and compares an
+  installed one with that text where it would compare it with `systemd/swapfile.swap`.
+  The swappiness file is the same `99-zz-swap.conf`.
+- Like any swap unit for a file, the unit waits for the mount that holds the file, and it
+  is wanted by `swap.target`, not required, as for `/swapfile`. A host that boots without
+  the volume does not turn the swapfile on and goes on booting without swap.
+- A swapfile already at the path is taken over, as a `/swapfile` made by hand is: it is
+  turned on when it is off, and it is not written again.
+- Where a line in `/etc/fstab` turned the swapfile at the path on before, the run leaves
+  the line and, once edge's unit is in place, prints the command that takes it out. The
+  same goes for any other file in `/etc/sysctl.d` that sets `vm.swappiness`.
+- The path is absolute and made of letters, digits, underscores and dots, each part
+  starting with a letter, digit or underscore, and its directory has to exist. Hyphens
+  are not accepted: systemd writes them as `\x2d` in the unit name, which every command
+  with the name would then have to quote. Any other value fails the swap step without
+  changing anything.
+- Changing the key does not move a swapfile that is on. From empty to a path while
+  `/swapfile` is on, the run prints the commands that take `/swapfile` and its unit away,
+  and the next `make host-apply` creates the new one. Until then `/swapfile`, its unit
+  and the swappiness file stay as they are. Back to empty, take the other one
+  away by hand first:
+
+  ```
+  sudo swapoff /app/swapfile
+  sudo systemctl disable app-swapfile.swap
+  sudo rm /etc/systemd/system/app-swapfile.swap /app/swapfile
+  sudo systemctl daemon-reload
+  make host-apply
+  ```
+
 ## Login prompt
 
 `make host-apply` (and so `make setup` on a new host) gives the shells on the host a
@@ -488,19 +663,21 @@ are written either way and simply go unread.
 
 ## `.env` keys
 
-| Key                    | Default       | Description                                                                                           |
-| ---------------------- | ------------- | ----------------------------------------------------------------------------------------------------- |
-| `APP_ENV`              | `local`       | `local` = workstation, anything else = server. Controls sudo and the server-only guard                |
-| `EDGE_NETWORK`         | `edge`        | Name of the one shared docker network; edge and every application join it as external                 |
-| `EDGE_TLS_MODE`        | `letsencrypt` | `letsencrypt` = Traefik's ACME resolver; `origin-ca` = certificates placed by hand in `certs/`        |
-| `ACME_EMAIL`           | —             | Registration address for Let's Encrypt (where expiry notices go)                                      |
-| `EDGE_CROWDSEC`        | `auto`        | `auto` = follow `EDGE_TLS_MODE`; `off` = no CrowdSec container and no bouncer, whatever the TLS mode  |
-| `CROWDSEC_BOUNCER_KEY` | —             | Shared secret between the Traefik bouncer and the CrowdSec LAPI; compose refuses to start without it  |
-| `COMPOSE_PROFILES`     | —             | Optional services to include in `up`/`update`; `db` adds the shared PostgreSQL instance               |
-| `POSTGRES_PASSWORD`    | —             | Superuser password of the shared PostgreSQL instance; read only when the db service starts            |
-| `POSTGRES_PORT`        | `5432`        | Host-side loopback port of the shared PostgreSQL instance; containers always use `edge-postgres:5432` |
-| `EDGE_HOST_NAME`       | —             | Host name `make host-apply` sets with `hostnamectl`; empty leaves the host name as it is              |
-| `EDGE_PROMPT_COLOR`    | —             | Prompt colour of the host name; empty = from `APP_ENV` (production red, staging yellow, else green)   |
+| Key                     | Default       | Description                                                                                           |
+| ----------------------- | ------------- | ----------------------------------------------------------------------------------------------------- |
+| `APP_ENV`               | `local`       | `local` = workstation, anything else = server. Controls sudo and the server-only guard                |
+| `EDGE_NETWORK`          | `edge`        | Name of the one shared docker network; edge and every application join it as external                 |
+| `EDGE_TLS_MODE`         | `letsencrypt` | `letsencrypt` = Traefik's ACME resolver; `origin-ca` = certificates placed by hand in `certs/`        |
+| `ACME_EMAIL`            | —             | Registration address for Let's Encrypt (where expiry notices go)                                      |
+| `EDGE_CROWDSEC`         | `auto`        | `auto` = follow `EDGE_TLS_MODE`; `off` = no CrowdSec container and no bouncer, whatever the TLS mode  |
+| `CROWDSEC_BOUNCER_KEY`  | —             | Shared secret between the Traefik bouncer and the CrowdSec LAPI; compose refuses to start without it  |
+| `COMPOSE_PROFILES`      | —             | Optional services to include in `up`/`update`; `db` adds the shared PostgreSQL instance               |
+| `POSTGRES_PASSWORD`     | —             | Superuser password of the shared PostgreSQL instance; read only when the db service starts            |
+| `POSTGRES_PORT`         | `5432`        | Host-side loopback port of the shared PostgreSQL instance; containers always use `edge-postgres:5432` |
+| `EDGE_HOST_NAME`        | —             | Host name `make host-apply` sets with `hostnamectl`; empty leaves the host name as it is              |
+| `EDGE_PROMPT_COLOR`     | —             | Prompt colour of the host name; empty = from `APP_ENV` (production red, staging yellow, else green)   |
+| `EDGE_SWAP_FILE`        | —             | Path of the swapfile `make host-apply` makes; empty = `/swapfile`                                     |
+| `EDGE_DOCKER_DATA_ROOT` | —             | docker's `data-root` (images, containers, volumes); empty leaves docker as it is                      |
 
 Generate `CROWDSEC_BOUNCER_KEY` with `openssl rand -hex 32`. `.env` is not tracked by git
 and exists only on the server. Compare it against the example with `make env CMD=check`.

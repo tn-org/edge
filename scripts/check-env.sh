@@ -41,8 +41,9 @@ app_env=$(val APP_ENV "$ENV" | tr -d "\"'")
 if [ -n "$app_env" ] && [ "$app_env" != "local" ]; then
   # Keys where the shared default is the right answer, so leaving them alone is correct
   # (the two mode keys default to what every host did before they existed; the two prompt
-  # keys, left empty, keep the host name and take the colour from APP_ENV)
-  shared_defaults="APP_ENV EDGE_NETWORK EDGE_TLS_MODE EDGE_CROWDSEC EDGE_HOST_NAME EDGE_PROMPT_COLOR"
+  # keys, left empty, keep the host name and take the colour from APP_ENV; the two disk
+  # keys, left empty, are what a host with one disk needs)
+  shared_defaults="APP_ENV EDGE_NETWORK EDGE_TLS_MODE EDGE_CROWDSEC EDGE_HOST_NAME EDGE_PROMPT_COLOR EDGE_SWAP_FILE EDGE_DOCKER_DATA_ROOT"
 
   unchanged=""
   for k in $(comm -12 <(keys "$EXAMPLE") <(keys "$ENV")); do
