@@ -1,6 +1,6 @@
 # Login prompt: host name, working directory and git branch ("Login prompt" in the README)
-# Installed to: /etc/profile.d/zz-edge-prompt.sh (by setup-prompt.sh, which replaces
-# __EDGE_PROMPT_COLOR__ with the colour code of the host name)
+# Installed to: /etc/profile.d/zz-edge-prompt.sh (by setup-prompt.sh, which fills in the
+# colour code of the host name)
 #
 # The name sorts after the other files in /etc/profile.d, so a PS1 one of them sets does
 # not take over from this one.

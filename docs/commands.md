@@ -100,8 +100,11 @@ installed by `make host-apply`; enable it once per host with
 | `make docker-prune` | Remove unused docker images                             | —                                                          | server  | manual (weekly: docker-prune.timer) |
 
 - `host-apply` runs the `scripts/setup-*.sh` steps in turn: first the swapfile with its
-  boot unit and its swappiness (`setup-swap.sh`), then log rotation, the host name and
-  login prompt ("Login prompt" in `README.md`), OS auto-updates, the pending reboot check,
+  boot unit and its swappiness (`setup-swap.sh`, at `EDGE_SWAP_FILE` when it is set),
+  then docker's data location when `EDGE_DOCKER_DATA_ROOT` is set (`setup-docker-data.sh`,
+  which never restarts docker; "Hosts with a second disk for `/app`" in `README.md`),
+  then log rotation, the host name and login prompt ("Login prompt" in `README.md`), OS
+  auto-updates, the pending reboot check,
   the blocking report, the image cleanup, the disk usage record, the
   access log count, the certificate report, host
   sync and the auto-follow unit, and it ends with one host sync run. The whole run is
@@ -132,7 +135,10 @@ installed by `make host-apply`; enable it once per host with
 
 Three keys need a value on a fresh host: `APP_ENV`, `ACME_EMAIL` and
 `CROWDSEC_BOUNCER_KEY`. `EDGE_NETWORK`, `EDGE_TLS_MODE` and `EDGE_CROWDSEC` can stay at
-their defaults (the full key list is in `README.md`).
+their defaults (the full key list is in `README.md`). `EDGE_SWAP_FILE` and
+`EDGE_DOCKER_DATA_ROOT` stay empty on a host with one disk; on a host with a second disk
+for `/app` they go into `.env` before `bootstrap-host.sh` runs ("Hosts with a second disk
+for `/app`" in `README.md`).
 
 - `CROWDSEC_BOUNCER_KEY` is the shared secret between the Traefik bouncer and CrowdSec.
   Generate it with `openssl rand -hex 32` and put it in `.env`; compose then registers it

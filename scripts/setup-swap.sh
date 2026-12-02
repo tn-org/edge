@@ -1,6 +1,10 @@
 #!/bin/bash
 # Create a swapfile and apply the kernel's swap tuning (safe to run any number of times)
 #
+# The swapfile is /swapfile, or the path EDGE_SWAP_FILE in .env names, for which the boot
+# unit is written from systemd/swapfile.swap; /swapfile below stands for either. What
+# changes with the key: "Elsewhere than /swapfile" under "Swap" in the README.
+#
 # The rules this script carries out and the reasons for them (the size, the disk limit,
 # when no swapfile is made, what happens to a /swapfile or an installed file changed by
 # hand, why its failure does not stop host-apply) are under "Swap" in the README. The
@@ -17,11 +21,13 @@
 #      the unit and load the tuning. Done on every run that gets this far, so a change to
 #      either file reaches the host through make host-apply. With no /swapfile: take both
 #      out again, the unit only when it is the same as systemd/swapfile.swap. A symlink in
-#      place of either file is left alone.
-#   3. Warn about a line in /etc/fstab that makes swap.target require the swapfile. The
-#      line is left as it is.
+#      place of either file is left alone. Elsewhere than /swapfile, also name the other
+#      sysctl files that set vm.swappiness and how to take them out.
+#   3. Warn about a line in /etc/fstab that makes swap.target require the swapfile.
+#      Elsewhere than /swapfile, say how to take out any line for it once edge's unit is in
+#      place. The lines are left as they are.
 # A /swapfile that is there but is not a regular file holding a swap area stops the script
-# before step 1, with nothing changed.
+# before step 1, with nothing changed, and so does an EDGE_SWAP_FILE that is not accepted.
 #
 # Usage: ./setup-swap.sh
 
@@ -33,17 +39,63 @@ ROOT_DIR="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT_DIR"
 
 SWAPFILE=/swapfile
-SWAPFILE_TMP="$SWAPFILE.tmp"
+DEFAULT_SWAPFILE="$SWAPFILE"
 # systemd/swapfile.swap. Its name is SWAPFILE escaped the way systemd names swap units, so
 # the two change together.
 SWAP_UNIT=swapfile.swap
+DEFAULT_UNIT="$SWAP_UNIT"
 SYSCTL_FILE=99-zz-swap.conf
-UNIT_PATH="/etc/systemd/system/$SWAP_UNIT"
 SYSCTL_PATH="/etc/sysctl.d/$SYSCTL_FILE"
-# The bounds of the size, and how much of the root filesystem the swapfile may leave used
+# The bounds of the size, and how much of its filesystem the swapfile may leave used
 MIN_MIB=1024
 MAX_MIB=4096
 MAX_USED_PERCENT=75
+# What the messages call the unit's source and the volume the swapfile is on
+unit_from="systemd/$SWAP_UNIT"
+volume="the root volume"
+
+# One key out of .env as it is written there. Unlike env_value in setup-prompt.sh, quotes
+# and spaces are kept, so that a value carrying them is refused rather than read as
+# another path.
+env_raw() {
+  [ -f .env ] || return 0
+  sed -n "/^$1=/{s/^$1=//;p;q;}" .env
+}
+
+swap_value="$(env_raw EDGE_SWAP_FILE)"
+if [ -n "$swap_value" ] && [ "$swap_value" != "$DEFAULT_SWAPFILE" ]; then
+  # No hyphen: systemd-escape writes it as \x2d in the unit name, which every command
+  # printed with the name would then have to quote
+  path_re='^(/[A-Za-z0-9_][A-Za-z0-9_.]*)+$'
+  if ! [[ "$swap_value" =~ $path_re ]]; then
+    echo "EDGE_SWAP_FILE in .env must be an absolute path of letters, digits, underscores and dots, each part starting with a letter, digit or underscore, with no quotes, spaces or hyphens (got: $swap_value); nothing was changed." >&2
+    exit 1
+  fi
+  if [ ! -d "$(dirname "$swap_value")" ]; then
+    echo "EDGE_SWAP_FILE in .env is $swap_value, but $(dirname "$swap_value") is not a directory; nothing was changed." >&2
+    echo "Correct the value or create the directory, then run: make host-apply" >&2
+    exit 1
+  fi
+  SWAPFILE="$swap_value"
+  SWAP_UNIT="$(systemd-escape --path --suffix=swap "$SWAPFILE")"
+  unit_from="the unit written from systemd/$DEFAULT_UNIT"
+  volume="the volume that holds $(dirname "$SWAPFILE")"
+  # The repo's unit with the path put in, without its comments, which are about /swapfile
+  unit_text="# Turns on $SWAPFILE at boot. Written by setup-swap.sh from systemd/$DEFAULT_UNIT for
+# EDGE_SWAP_FILE in .env; the comments are in that file.
+$(sed -e '/^#/d' \
+    -e "s|^Description=Swapfile created by edge ($DEFAULT_SWAPFILE)\$|Description=Swapfile created by edge ($SWAPFILE)|" \
+    -e "s|^ConditionPathExists=$DEFAULT_SWAPFILE\$|ConditionPathExists=$SWAPFILE|" \
+    -e "s|^What=$DEFAULT_SWAPFILE\$|What=$SWAPFILE|" \
+    "$ROOT_DIR/systemd/$DEFAULT_UNIT")"
+  if ! grep -qxF "What=$SWAPFILE" <<<"$unit_text" \
+    || ! grep -qxF "ConditionPathExists=$SWAPFILE" <<<"$unit_text"; then
+    echo "systemd/$DEFAULT_UNIT no longer has the What= and ConditionPathExists= lines this script fills in for EDGE_SWAP_FILE; nothing was changed." >&2
+    exit 1
+  fi
+fi
+SWAPFILE_TMP="$SWAPFILE.tmp"
+UNIT_PATH="/etc/systemd/system/$SWAP_UNIT"
 
 # A /swapfile that is there must be a regular file holding a swap area, the way mkswap
 # writes it. Anything else is nothing this script made, and the steps below would damage
@@ -155,6 +207,7 @@ if [ -e "$SWAPFILE_TMP" ] || [ -L "$SWAPFILE_TMP" ]; then
 fi
 
 active="$(active_swaps)"
+default_swap_on=0
 if grep -qxF "$SWAPFILE" <<<"$active"; then
   echo "$SWAPFILE is already active swap"
   restrict_swapfile
@@ -194,6 +247,15 @@ elif [ -f "$SWAPFILE" ]; then
   swapfile_state=active
 elif [ -n "$active" ]; then
   echo "Other swap is already active; $SWAPFILE is not created"
+  if [ "$SWAPFILE" != "$DEFAULT_SWAPFILE" ] && grep -qxF "$DEFAULT_SWAPFILE" <<<"$active"; then
+    default_swap_on=1
+    echo "  It includes $DEFAULT_SWAPFILE, the swapfile edge makes while EDGE_SWAP_FILE is empty. To move the swap to $SWAPFILE (\"Size and disk space\" under \"Swap\" in the README says when swapoff is safe):"
+    echo "    sudo swapoff $DEFAULT_SWAPFILE"
+    echo "    sudo systemctl disable $DEFAULT_UNIT"
+    echo "    sudo rm /etc/systemd/system/$DEFAULT_UNIT $DEFAULT_SWAPFILE"
+    echo "    sudo systemctl daemon-reload"
+    echo "    make host-apply"
+  fi
   swapfile_state=missing
 else
   # The host's memory rounded up to a whole GiB, kept between MIN_MIB and MAX_MIB
@@ -227,7 +289,7 @@ else
     "$SCRIPT_DIR/notify.sh" --warn "Swap not created: not enough free disk space" <<EOF || true
 Even the smallest swapfile (${MIN_MIB} MiB) would leave $fs_dir ${min_used_percent}% used, above the ${MAX_USED_PERCENT}% limit (the ops console warns about the disk at 80%). This host's memory calls for ${full_mib} MiB.
 Free: ${avail_mib} MiB of ${total_mib} MiB.
-Free up space or grow the root volume (and its filesystem), then run: make host-apply
+Free up space or grow $volume (and its filesystem), then run: make host-apply
 That run creates the swapfile and keeps the disk busy while it does; "Swap" in the edge README says when to run it.
 EOF
     # Not an exit, and the script still succeeds: step 2 below has to take out what an
@@ -277,11 +339,20 @@ EOF
 fi
 
 # ---- 2. Boot unit and tuning -------------------------------------------------
+unit_src="$ROOT_DIR/systemd/$SWAP_UNIT"
+if [ "$SWAPFILE" != "$DEFAULT_SWAPFILE" ]; then
+  unit_src="$(mktemp)"
+  trap 'rm -f "$unit_src"' EXIT
+  printf '%s\n' "$unit_text" >"$unit_src"
+fi
+
+unit_in_place=0
 case "$swapfile_state" in
   active)
     echo ""
     echo "Installing the swap unit ($UNIT_PATH)..."
-    if place_file "$ROOT_DIR/systemd/$SWAP_UNIT" "$UNIT_PATH" "sudo systemctl unmask $SWAP_UNIT"; then
+    if place_file "$unit_src" "$UNIT_PATH" "sudo systemctl unmask $SWAP_UNIT"; then
+      unit_in_place=1
       if [ "$placed" = installed ]; then
         sudo systemctl daemon-reload
       fi
@@ -298,6 +369,22 @@ case "$swapfile_state" in
       # is serving traffic. At boot systemd-sysctl reads it together with the rest.
       sudo sysctl -q -p "$SYSCTL_PATH"
       echo "  vm.swappiness = $(sysctl -n vm.swappiness)"
+      # A swapfile elsewhere than /swapfile was set up by hand on the hosts that had one
+      # before EDGE_SWAP_FILE, with a sysctl file of its own. Symlinks are passed over:
+      # 99-sysctl.conf is the OS's link to /etc/sysctl.conf.
+      if [ "$SWAPFILE" != "$DEFAULT_SWAPFILE" ]; then
+        other_tuning=()
+        for f in /etc/sysctl.d/*.conf; do
+          if [ -f "$f" ] && [ ! -L "$f" ] && [ "$f" != "$SYSCTL_PATH" ] \
+            && grep -qE '^[[:space:]]*vm\.swappiness[[:space:]]*=' "$f"; then
+            other_tuning+=("$f")
+          fi
+        done
+        if [ "${#other_tuning[@]}" -gt 0 ]; then
+          echo "  vm.swappiness is set in ${other_tuning[*]} as well; left as it is."
+          echo "  If that was put there by hand for $SWAPFILE, $SYSCTL_PATH does the same now. To take it out: sudo rm ${other_tuning[*]}"
+        fi
+      fi
     fi
     ;;
   missing|disk_short)
@@ -316,7 +403,7 @@ case "$swapfile_state" in
       describe_link "$UNIT_PATH"
     elif [ -e "$UNIT_PATH" ]; then
       unit_cmp=0
-      cmp -s "$ROOT_DIR/systemd/$SWAP_UNIT" "$UNIT_PATH" || unit_cmp=$?
+      cmp -s "$unit_src" "$UNIT_PATH" || unit_cmp=$?
       case "$unit_cmp" in
         0)
           sudo systemctl disable "$SWAP_UNIT"
@@ -325,17 +412,20 @@ case "$swapfile_state" in
           echo "  Removed $UNIT_PATH"
           ;;
         1)
-          echo "  $UNIT_PATH differs from systemd/$SWAP_UNIT in this repo: left as it is"
+          echo "  $UNIT_PATH differs from $unit_from in this repo: left as it is"
           ;;
         *)
-          echo "  $UNIT_PATH could not be compared with systemd/$SWAP_UNIT (cmp exited with status $unit_cmp): left as it is"
+          echo "  $UNIT_PATH could not be compared with $unit_from (cmp exited with status $unit_cmp): left as it is"
           ;;
       esac
       if [ "$unit_cmp" -ne 0 ]; then
         echo "  If it is not needed, take it out by hand: sudo systemctl disable $SWAP_UNIT, sudo rm $UNIT_PATH, sudo systemctl daemon-reload"
       fi
     fi
-    if [ -L "$SYSCTL_PATH" ]; then
+    if [ "$default_swap_on" -eq 1 ]; then
+      # The other active swap is edge's own /swapfile, which this file still tunes
+      echo "  $SYSCTL_PATH is left in place for $DEFAULT_SWAPFILE, which is still on"
+    elif [ -L "$SYSCTL_PATH" ]; then
       describe_link "$SYSCTL_PATH"
     elif [ -e "$SYSCTL_PATH" ]; then
       sudo rm -f "$SYSCTL_PATH"
@@ -372,6 +462,15 @@ if [ -f /etc/fstab ] && awk -v path="$SWAPFILE" '
   echo ""
   echo "Warning: /etc/fstab has a line for $SWAPFILE; it is left as it is."
   echo "From that line systemd makes $SWAP_UNIT a requirement of swap.target, so whenever $SWAPFILE cannot be turned on at boot, swap.target fails along with it. Removing the line makes the swap optional again (see \"Swap\" in the README)."
+fi
+# Elsewhere than /swapfile, such a line is how the hosts that had a swapfile there before
+# EDGE_SWAP_FILE turned it on. Once edge's unit is in place it only does the same again.
+if [ "$SWAPFILE" != "$DEFAULT_SWAPFILE" ] && [ "$unit_in_place" -eq 1 ] && [ -f /etc/fstab ] \
+  && awk -v path="$SWAPFILE" '$1 == path && $3 == "swap" { found = 1 } END { exit !found }' /etc/fstab; then
+  echo ""
+  echo "/etc/fstab has a line for $SWAPFILE; it is left as it is. $SWAP_UNIT turns $SWAPFILE on at boot, so the line is no longer needed. To take it out:"
+  echo "  sudo sed -i '\\|^${SWAPFILE//./[.]}[[:space:]]|d' /etc/fstab"
+  echo "  sudo systemctl daemon-reload"
 fi
 
 echo ""
