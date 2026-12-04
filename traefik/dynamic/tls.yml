@@ -13,7 +13,10 @@ tls:
       # directly or sending an unrelated SNI completes the handshake using the first
       # router's certificate.
       sniStrict: true
+      # Go uses only the groups listed here, so the post-quantum hybrid has to be named.
+      # It is TLS 1.3 only; X25519 and P-256 stay for TLS 1.2 clients.
       curvePreferences:
+        - X25519MLKEM768
         - X25519
         - CurveP256
       # TLS 1.3 cipher suites are fixed in Go and cannot be set here (entries would be
